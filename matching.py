@@ -17,34 +17,49 @@ class FrameSignal:
     shuttle_y: Optional[float] = None
     score: float = 0.0
 
+# Structuring elements never change, so build them once instead of once per frame.
+_KERNEL_TOPHAT = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+_KERNEL_CLEAN = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+_KERNEL_DILATE = np.ones((3, 3), np.uint8)
+
+
 def detect_shuttle_in_frame(
     frame: np.ndarray,
     prev_frame: Optional[np.ndarray],
-    last_known_pos: Optional[Tuple[float, float]] = None
-) -> Tuple[Optional[float], Optional[float], float]:
+    last_known_pos: Optional[Tuple[float, float]] = None,
+    prev_gray: Optional[np.ndarray] = None,
+    return_gray: bool = False,
+):
+    """
+    prev_gray (optional): the grey-scale version of prev_frame. Passing it
+    avoids converting the previous frame to grey a second time (the caller
+    already did that when it processed that frame). The result is identical.
+    return_gray: also return this frame's grey image as a 4th value.
+    """
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
     # Top-Hat Filter
-    kernel_tophat = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    kernel_tophat = _KERNEL_TOPHAT
     tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel_tophat)
     _, bright_mask = cv2.threshold(tophat, 30, 255, cv2.THRESH_BINARY)
 
     # Motion Mask
-    if prev_frame is not None:
-        prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
+    if prev_frame is not None or prev_gray is not None:
+        if prev_gray is None:
+            prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
         diff = cv2.absdiff(gray, prev_gray)
         _, motion_mask = cv2.threshold(diff, 12, 255, cv2.THRESH_BINARY)
         motion_mask = cv2.dilate(
             motion_mask,
-            np.ones((3, 3), np.uint8),
+            _KERNEL_DILATE,
             iterations=1
         )
         candidate_mask = cv2.bitwise_and(bright_mask, motion_mask)
     else:
         candidate_mask = bright_mask
 
-    kernel_clean = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    kernel_clean = _KERNEL_CLEAN
     candidate_mask = cv2.morphologyEx(
         candidate_mask,
         cv2.MORPH_OPEN,
@@ -96,9 +111,9 @@ def detect_shuttle_in_frame(
                     best_candidate = (cx, cy, score)
 
     if best_candidate:
-        return best_candidate
+        return (*best_candidate, gray) if return_gray else best_candidate
 
-    return None, None, 0.0
+    return (None, None, 0.0, gray) if return_gray else (None, None, 0.0)
 
 
 def extract_trajectory(folder_path: str, progress_callback=None, progress_start=0.0, progress_span=0.0, camera_label=""):
@@ -116,7 +131,7 @@ def extract_trajectory(folder_path: str, progress_callback=None, progress_start=
     filenames = [os.path.basename(p) for p in image_paths]
 
     signals = []
-    prev_frame = None
+    prev_gray = None
     last_pos = None
 
     for idx, img_path in enumerate(image_paths):
@@ -125,10 +140,12 @@ def extract_trajectory(folder_path: str, progress_callback=None, progress_start=
         if frame is None:
             continue
 
-        x, y, score = detect_shuttle_in_frame(
+        x, y, score, prev_gray = detect_shuttle_in_frame(
             frame,
-            prev_frame,
-            last_known_pos=last_pos
+            None,
+            last_known_pos=last_pos,
+            prev_gray=prev_gray,
+            return_gray=True,
         )
 
         if x is not None and y is not None:
@@ -142,8 +159,6 @@ def extract_trajectory(folder_path: str, progress_callback=None, progress_start=
                 score=score
             )
         )
-
-        prev_frame = frame
 
         if progress_callback and (idx % 5 == 0 or idx + 1 == len(image_paths)):
             fraction = (idx + 1) / len(image_paths)

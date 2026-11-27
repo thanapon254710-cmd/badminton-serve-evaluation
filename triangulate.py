@@ -1,9 +1,77 @@
 import cv2
 import numpy as np
 import time
+import os
+import queue
+import threading
 from ultralytics import YOLO
 
 import multi_serve
+
+# Loading the YOLO weights takes seconds, so keep one loaded copy per weights
+# file and reuse it for every evaluation (it is re-loaded if the file changes).
+_MODEL_CACHE = {}
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def _load_model_cached(model_path):
+    try:
+        stamp = os.path.getmtime(model_path)
+    except OSError:
+        stamp = None
+    key = (os.path.abspath(str(model_path)), stamp)
+    with _MODEL_CACHE_LOCK:
+        entry = _MODEL_CACHE.get(key)
+        if entry is None:
+            _MODEL_CACHE.clear()          # keep at most one model in memory
+            entry = (YOLO(model_path), threading.Lock())
+            _MODEL_CACHE[key] = entry
+        return entry
+
+
+def _read_frame_pairs(cap_side, cap_back, prefetch=8):
+    """
+    Yield (frame_side, frame_back) until either video ends. Frames are decoded
+    in a background thread so decoding overlaps with YOLO inference; the frames
+    and their order are exactly what a plain read() loop would give.
+    """
+    q = queue.Queue(maxsize=prefetch)
+    stop = threading.Event()
+    DONE = object()
+
+    def worker():
+        try:
+            while not stop.is_set() and cap_side.isOpened() and cap_back.isOpened():
+                ret_s, frame_s = cap_side.read()
+                ret_b, frame_b = cap_back.read()
+                if not ret_s or not ret_b:
+                    break
+                while not stop.is_set():
+                    try:
+                        q.put((frame_s, frame_b), timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            while not stop.is_set():
+                try:
+                    q.put(DONE, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        while True:
+            item = q.get()
+            if item is DONE:
+                break
+            yield item
+    finally:
+        stop.set()
+        t.join(timeout=5)
+
 
 class BadmintonTracker3D:
     def __init__(self, model_path, calib_file, infer_width=960):
@@ -13,7 +81,7 @@ class BadmintonTracker3D:
         detection accuracy. Set to None to disable resizing and run at
         native resolution.
         """
-        self.model = YOLO(model_path)
+        self.model, self._model_lock = _load_model_cached(model_path)
         self.infer_width = infer_width
 
         device = getattr(self.model, "device", None)
@@ -29,22 +97,16 @@ class BadmintonTracker3D:
         self.P_side = calib['P_side']
         self.P_back = calib['P_back']
 
-    def detect_shuttlecock_candidates_2d(self, frame):
-        """
-        Run YOLOv8 and return EVERY shuttlecock-like detection in the frame as
-        a list of (cx, cy, conf) in full-resolution pixels (possibly empty).
-        Used by the multi-serve path, where resting shuttles on the court are
-        detected alongside the one in flight and must be told apart later.
-        """
-        infer_frame = frame
-        scale = 1.0
-
+    def _prepare(self, frame):
+        """Resize for inference. Returns (image, scale) exactly as before."""
         if self.infer_width is not None and frame.shape[1] > self.infer_width:
             scale = self.infer_width / frame.shape[1]
             new_h = int(frame.shape[0] * scale)
-            infer_frame = cv2.resize(frame, (self.infer_width, new_h))
+            return cv2.resize(frame, (self.infer_width, new_h)), scale
+        return frame, 1.0
 
-        results = self.model(infer_frame, conf=0.20, verbose=False)
+    @staticmethod
+    def _candidates_from_results(results, scale):
         candidates = []
         for r in results:
             for box in r.boxes:
@@ -56,6 +118,47 @@ class BadmintonTracker3D:
                     conf,
                 ))
         return candidates
+
+    def detect_candidates_pair(self, frame_side, frame_back):
+        """
+        Candidates for the side and back frame of the same instant, using ONE
+        batched model call when both inference images have the same size
+        (better GPU use than two separate calls). Returns (cands_side, cands_back).
+        """
+        img_s, sc_s = self._prepare(frame_side)
+        img_b, sc_b = self._prepare(frame_back)
+        with self._model_lock:
+            if img_s.shape == img_b.shape:
+                res = self.model([img_s, img_b], conf=0.20, verbose=False)
+                if len(res) == 2:
+                    return (self._candidates_from_results([res[0]], sc_s),
+                            self._candidates_from_results([res[1]], sc_b))
+            rs = self.model(img_s, conf=0.20, verbose=False)
+            rb = self.model(img_b, conf=0.20, verbose=False)
+        return (self._candidates_from_results(rs, sc_s),
+                self._candidates_from_results(rb, sc_b))
+
+    def detect_shuttlecock_candidates_2d(self, frame):
+        """
+        Run YOLOv8 and return EVERY shuttlecock-like detection in the frame as
+        a list of (cx, cy, conf) in full-resolution pixels (possibly empty).
+        Used by the multi-serve path, where resting shuttles on the court are
+        detected alongside the one in flight and must be told apart later.
+        """
+        infer_frame, scale = self._prepare(frame)
+        with self._model_lock:
+            results = self.model(infer_frame, conf=0.20, verbose=False)
+        return self._candidates_from_results(results, scale)
+
+    @staticmethod
+    def _best_point(candidates):
+        if not candidates:
+            return None
+        best = candidates[0]
+        for c in candidates[1:]:
+            if c[2] > best[2]:
+                best = c
+        return np.array([best[0], best[1]], dtype=np.float32)
 
     def detect_shuttlecock_2d(self, frame):
         """Runs YOLOv8 inference to detect shuttlecock centroid (x, y).
@@ -176,15 +279,10 @@ class BadmintonTracker3D:
         frame_idx = 0
         start_time = time.time()
 
-        while cap_side.isOpened() and cap_back.isOpened():
-            ret_s, frame_s = cap_side.read()
-            ret_b, frame_b = cap_back.read()
-
-            if not ret_s or not ret_b:
-                break
-
-            pt_side = self.detect_shuttlecock_2d(frame_s)
-            pt_back = self.detect_shuttlecock_2d(frame_b)
+        for frame_s, frame_b in _read_frame_pairs(cap_side, cap_back):
+            cs, cb = self.detect_candidates_pair(frame_s, frame_b)
+            pt_side = self._best_point(cs)
+            pt_back = self._best_point(cb)
 
             if pt_side is not None:
                 side_points_2d.append(pt_side)
@@ -290,14 +388,8 @@ class BadmintonTracker3D:
         side_cands, back_cands = [], []
         start_time = time.time()
         frames_with_both = 0
-        while cap_side.isOpened() and cap_back.isOpened():
-            ret_s, frame_s = cap_side.read()
-            ret_b, frame_b = cap_back.read()
-            if not ret_s or not ret_b:
-                break
-
-            cs = self.detect_shuttlecock_candidates_2d(frame_s)
-            cb = self.detect_shuttlecock_candidates_2d(frame_b)
+        for frame_s, frame_b in _read_frame_pairs(cap_side, cap_back):
+            cs, cb = self.detect_candidates_pair(frame_s, frame_b)
             side_cands.append(cs)
             back_cands.append(cb)
             if cs and cb:

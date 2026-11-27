@@ -59,6 +59,7 @@ h2{font-size:14px;margin:0}h3{font-size:13px;margin:0}p{margin:0}
 .landing-title{font:600 14px "Space Grotesk",sans-serif;margin-bottom:9px}
 .map-frame{position:relative;flex:1;min-height:0;border-radius:6px;overflow:hidden;background:#04a94f;display:flex;align-items:center;justify-content:center}
 .map-frame img{width:100%;height:100%;object-fit:contain;display:block}
+.map-overlay{position:absolute;pointer-events:none}
 .landing-marker{position:absolute;width:1px;height:1px;transform:translate(-50%,-50%);pointer-events:none}
 .landing-dot{position:absolute;width:15px;height:15px;left:0;top:0;transform:translate(-50%,-50%);border-radius:50%;background:var(--court);border:3px solid #fff;box-shadow:0 1px 5px rgba(0,0,0,.35)}
 /* one marker per serve: the selected serve is large, ringed and labelled; the others are small numbered dots */
@@ -333,21 +334,49 @@ h2{font-size:14px;margin:0}h3{font-size:13px;margin:0}p{margin:0}
       if(fromUser)seekVideos(shots[index]);
     }
     // ---- landing map: every serve is drawn, the selected one is highlighted ----
-    const MAP={w:1297,h:1262,ox:657,oy:4,depthEnd:1223,left:167,right:1152,courtW:5.18,courtD:6.70};
-    const mapFrame=document.querySelector(".map-frame");
-    // Target marker position comes from data attributes so no template tag sits inside a CSS style.
-    const tgt=current.landing_target;
-    if(tgt&&tgt.mode==="point"){
-      const tm=document.createElement("div");tm.className="target-marker";tm.id="targetMarker";tm.title="Target: "+(tgt.name||"");
-      tm.style.left=((MAP.ox+(tgt.y/MAP.courtW)*(MAP.right-MAP.left))/MAP.w*100).toFixed(3)+"%";
-      tm.style.top=((MAP.oy+(tgt.x/MAP.courtD)*(MAP.depthEnd-MAP.oy))/MAP.h*100).toFixed(3)+"%";
-      tm.innerHTML="<span></span>";mapFrame.appendChild(tm);
+    // Pixel anchors measured from top_view_spot.jpg (1297 x 1262).
+    const MAP={w:1297,h:1262,ox:657,left:167,right:1152,courtW:5.18,
+      depth:[[0,4],[1.98,252],[5.94,1099],[6.70,1223]]};
+    function mapPoint(x,y){
+      const a=MAP.depth;
+      let i=0;
+      while(i<a.length-2 && x>a[i+1][0])i++;
+      const [x0,p0]=a[i], [x1,p1]=a[i+1];
+      return {px:MAP.ox+y/MAP.courtW*(MAP.right-MAP.left),
+        py:p0+(x-x0)/(x1-x0)*(p1-p0)};
     }
+    const frame=document.querySelector(".map-frame");
+    const mapFrame=document.createElement("div");mapFrame.className="map-overlay";
+    frame.appendChild(mapFrame);
+    // Match the actual object-fit:contain image rectangle, excluding letterboxing.
+    function sizeMapOverlay(){
+      const w=frame.clientWidth,h=frame.clientHeight;
+      const scale=Math.min(w/MAP.w,h/MAP.h);
+      const iw=MAP.w*scale,ih=MAP.h*scale;
+      Object.assign(mapFrame.style,{width:iw+"px",height:ih+"px",left:(w-iw)/2+"px",top:(h-ih)/2+"px"});
+    }
+    sizeMapOverlay();
+    if(typeof ResizeObserver!=="undefined")new ResizeObserver(sizeMapOverlay).observe(frame);
+    else window.addEventListener("resize",sizeMapOverlay);
+    // Use the exact target returned by the scoring backend, not a new distance calculation.
+    const tgt=current.landing_target;
+    const tm=document.createElement("div");tm.className="target-marker";tm.id="targetMarker";
+    tm.innerHTML="<span></span>";tm.hidden=true;mapFrame.appendChild(tm);
+    function showTarget(target){
+      tm.hidden=true;
+      if(!target||target.x==null||target.y==null||!Number.isFinite(Number(target.x))||!Number.isFinite(Number(target.y)))return;
+      tm.title="Target: "+(target.name||"");
+      const {px,py}=mapPoint(Number(target.x),Number(target.y));
+      tm.style.left=(px/MAP.w*100).toFixed(3)+"%";
+      tm.style.top=(py/MAP.h*100).toFixed(3)+"%";
+      tm.hidden=false;
+    }
+    // The manually selected grid point remains fixed for every serve.
+    if(tgt&&tgt.mode==="point")showTarget(tgt);
     const markers=shots.map((s,i)=>{
       const xy=s.landing_coordinate_m||current.landing_coordinate_m;
       const inStatus=(s.landing_status||"OUT")==="IN";
-      const px=MAP.ox+(Number(xy[1])/MAP.courtW)*(MAP.right-MAP.left);
-      const py=MAP.oy+(Number(xy[0])/MAP.courtD)*(MAP.depthEnd-MAP.oy);
+      const {px,py}=mapPoint(Number(xy[0]),Number(xy[1]));
       const el=document.createElement("div");
       el.className="landing-marker lm "+(inStatus?"landing-in":"landing-out")+(px/MAP.w>0.6?" lm-flip":"");   // label goes to the left near the right edge
       el.style.left=(px/MAP.w*100).toFixed(3)+"%";el.style.top=(py/MAP.h*100).toFixed(3)+"%";
@@ -367,6 +396,8 @@ h2{font-size:14px;margin:0}h3{font-size:13px;margin:0}p{margin:0}
       const inStatus=(s.landing_status||"OUT")==="IN";
       document.querySelector('[data-field="score"]').textContent=Number(s.final_score||0).toFixed(1);
       const cs=s.component_scores||{}, tg=s.landing_target||{}, f1=v=>Number(v||0).toFixed(1), f2=v=>Number(v||0).toFixed(2);
+      // In four-corner mode, highlight only the GCP used for the active serve.
+      if(tgt&&tgt.mode==="corners")showTarget(tg.mode==="corners"?tg:null);
       document.querySelector('[data-field="lps"]').textContent=f1(cs.LPS);
       document.querySelector('[data-field="ncs"]').textContent=f1(cs.NCS);
       document.querySelector('[data-field="phs"]').textContent=f1(cs.PHS);

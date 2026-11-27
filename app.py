@@ -4,6 +4,8 @@ import subprocess
 import cv2
 import numpy as np
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import time
 import uuid
 import json
@@ -421,29 +423,47 @@ def extract_video_frames(video_path, output_dir, job_id, label):
     if fps <= 0:
         fps = 30.0
 
+    # Decoding stays sequential, but the JPEG encoding + disk write of each
+    # frame runs in a few worker threads (cv2.imwrite releases the GIL), so
+    # decoding and encoding overlap. The files written are identical.
+    workers = max(1, min(4, os.cpu_count() or 1))
+    in_flight = deque()
+
+    def _check(item):
+        fut, idx = item
+        if not fut.result():
+            raise RuntimeError(f"Could not save extracted frame {idx} for {label}.")
+
     frame_idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
 
-        out_path = os.path.join(output_dir, f"frame_{frame_idx:06d}.jpg")
-        if not cv2.imwrite(out_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 92]):
-            cap.release()
-            raise RuntimeError(f"Could not save extracted frame {frame_idx} for {label}.")
+                out_path = os.path.join(output_dir, f"frame_{frame_idx:06d}.jpg")
+                in_flight.append((
+                    pool.submit(cv2.imwrite, out_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 92]),
+                    frame_idx,
+                ))
+                while len(in_flight) > workers * 4:   # keep memory bounded
+                    _check(in_flight.popleft())
 
-        frame_idx += 1
+                frame_idx += 1
 
-        if frame_idx % 5 == 0 or frame_idx == total:
-            update_upload_job(
-                job_id,
-                status="extracting",
-                current=frame_idx,
-                total=total,
-                message=f"Extracting {label} frames… {frame_idx} / {total}",
-            )
-
-    cap.release()
+                if frame_idx % 5 == 0 or frame_idx == total:
+                    update_upload_job(
+                        job_id,
+                        status="extracting",
+                        current=frame_idx,
+                        total=total,
+                        message=f"Extracting {label} frames… {frame_idx} / {total}",
+                    )
+            while in_flight:
+                _check(in_flight.popleft())
+    finally:
+        cap.release()
 
     if frame_idx == 0:
         raise RuntimeError(f"No frames could be extracted from the {label} video.")
@@ -587,6 +607,11 @@ def create_sync_video(frame_paths, output_path, fps, frame_size):
         writer.release()
 
 
+# False = copy the already-saved JPGs (faster, no second JPEG compression).
+# True  = original behaviour (decode + re-compress every synchronized frame).
+REENCODE_SYNC_FRAMES = False
+
+
 def save_synchronized_outputs(
     match_result, output_root, job_id, side_fps, back_fps, progress_callback=None
 ):
@@ -617,20 +642,28 @@ def save_synchronized_outputs(
         src_back = os.path.join(match_result["folder_a"], match["file_a"])
         src_side = os.path.join(match_result["folder_b"], match["file_b"])
 
-        back_frame = cv2.imread(src_back)
-        side_frame = cv2.imread(src_side)
-
-        if back_frame is None or side_frame is None:
-            continue
-
         back_ext = ".jpg"
         side_ext = ".jpg"
 
         back_dst = os.path.join(back_dir, f"pair_{idx:04d}_back{back_ext}")
         side_dst = os.path.join(side_dir, f"pair_{idx:04d}_side{side_ext}")
 
-        cv2.imwrite(back_dst, back_frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
-        cv2.imwrite(side_dst, side_frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        if REENCODE_SYNC_FRAMES:
+            # Old behaviour: decode and compress every frame a second time.
+            back_frame = cv2.imread(src_back)
+            side_frame = cv2.imread(src_side)
+            if back_frame is None or side_frame is None:
+                continue
+            cv2.imwrite(back_dst, back_frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+            cv2.imwrite(side_dst, side_frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        else:
+            # The frames were already saved as q92 JPGs during extraction, so
+            # just copy the files (no decode, no second lossy compression).
+            try:
+                shutil.copyfile(src_back, back_dst)
+                shutil.copyfile(src_side, side_dst)
+            except OSError:
+                continue
 
         back_paths.append(back_dst)
         side_paths.append(side_dst)
@@ -692,20 +725,20 @@ def save_synchronized_outputs(
     # (Flask's default /static route serves anything under STATIC_DIR),
     # re-encoded to a codec browsers can actually decode.
     if progress_callback:
-        progress_callback(98.5, "Preparing browser preview: back camera…")
+        progress_callback(98.5, "Preparing browser previews (both cameras)…")
 
-    make_browser_playable_copy(
-        os.path.join(UPLOAD_VIDEO_DIR, "back_sync.mp4"),
-        os.path.join(STATIC_DIR, "back_sync.mp4"),
-    )
-
-    if progress_callback:
-        progress_callback(99.0, "Preparing browser preview: side camera…")
-
-    make_browser_playable_copy(
-        os.path.join(UPLOAD_VIDEO_DIR, "side_sync.mp4"),
-        os.path.join(STATIC_DIR, "side_sync.mp4"),
-    )
+    # The two encodes are independent ffmpeg processes: run them side by side.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        previews = [
+            pool.submit(
+                make_browser_playable_copy,
+                os.path.join(UPLOAD_VIDEO_DIR, f"{cam}_sync.mp4"),
+                os.path.join(STATIC_DIR, f"{cam}_sync.mp4"),
+            )
+            for cam in ("back", "side")
+        ]
+        for fut in previews:
+            fut.result()
 
     return len(back_paths), sync_fps
 
